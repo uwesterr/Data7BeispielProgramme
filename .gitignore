@@ -1,7 +1,10 @@
 _docs/
 _proc/
 *.html
-
+*.css
+*-html
+*.js
+*.woff
 *.bak
 .gitattributes
 .last_checked
@@ -15,7 +18,7 @@ tmp*
 tags
 *.pkg
 *.pt
-
+codex*
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -23,7 +26,8 @@ __pycache__/
 
 # C extensions
 *.so
-
+*.gitignore
+.RH*
 # Distribution / packaging
 .Python
 env/
