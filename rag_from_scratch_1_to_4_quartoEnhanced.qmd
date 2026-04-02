@@ -1,0 +1,544 @@
+---
+title: RAG From Scratch 1 to 4
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-summary: Show code
+    smooth-scroll: true
+jupyter:
+  kernelspec:
+    display_name: Python (data7_conda_env)
+    language: python
+    name: data7_conda_env
+---
+
+::: {.callout-tip title="How to Run This Notebook"}
+- Environment: data7_conda_env
+- Render command: quarto render rag_from_scratch_1_to_4_quartoEnhanced.ipynb --to html
+:::
+
+# RAG From Scratch: Overview
+
+::: {.callout-note title="Learning Goal"}
+Build a practical understanding of Retrieval-Augmented Generation (RAG) as a business-ready pattern for question answering on company knowledge.
+:::
+
+This notebook demonstrates the full RAG flow from start to finish.
+
+- Source code inspiration: https://github.com/langchain-ai/rag-from-scratch
+- Video playlist: https://www.youtube.com/playlist?list=PLfaIDFEXuae2LXbO1_PKyVJiQ23ZztA0x
+
+For Digital Business students: RAG enables assistants that answer with internal knowledge (reports, policies, FAQs), not only general model memory.
+
+## Four Building Blocks
+
+1. Indexing: prepare and store document knowledge
+2. Retrieval: fetch the most relevant chunks for a question
+3. Generation: answer with the LLM using retrieved context
+4. RAG chain: compose all steps into one pipeline
+
+They build toward the broader RAG landscape shown below:
+
+![Screenshot 2024-03-25 at 8.30.33 PM.png](attachment:c566957c-a8ef-41a9-9b78-e089d35cf0b7.png)
+
+## Environment Setup
+
+(1) Install packages
+
+```{python}
+import os
+
+print("OPENAI_API_KEY:", bool(os.getenv("OPENAI_API_KEY")))
+print("LANGSMITH_API_KEY:", bool(os.getenv("LANGSMITH_API_KEY")))
+print("LANGCHAIN_API_KEY:", bool(os.getenv("LANGCHAIN_API_KEY")))
+print("LANGSMITH_TRACING:", os.getenv("LANGSMITH_TRACING"))
+print("LANGSMITH_PROJECT:", os.getenv("LANGSMITH_PROJECT"))
+```
+
+
+```{python}
+# Install all libraries needed for loading data, embedding text, storing vectors, and calling the LLM
+! pip install langchain_community tiktoken langchain-openai langchainhub chromadb langchain langchain-text-splitters
+```
+
+::: {.callout-tip title="Optional Monitoring with LangSmith"}
+Use LangSmith to trace chain execution and debug behavior.
+
+Set these environment variables before starting Jupyter:
+- LANGSMITH_API_KEY
+- LANGSMITH_TRACING=true
+- LANGSMITH_PROJECT=rag-from-scratch-notebook (recommended)
+
+Docs: https://docs.smith.langchain.com/
+:::
+
+```{python}
+import os
+
+# Required for OpenAI calls used throughout the notebook
+api_key = os.getenv("OPENAI_API_KEY")
+if not api_key:
+    raise RuntimeError("Please set OPENAI_API_KEY in your shell environment first.")
+
+# Optional LangSmith tracing for LangChain monitoring
+langsmith_api_key = os.getenv("LANGSMITH_API_KEY")
+langsmith_project = os.getenv("LANGSMITH_PROJECT", "rag-from-scratch-notebook")
+langsmith_tracing_enabled = bool(langsmith_api_key)
+
+if langsmith_tracing_enabled:
+    os.environ["LANGSMITH_TRACING"] = "true"
+    os.environ.setdefault("LANGSMITH_PROJECT", langsmith_project)
+    print(f"LangSmith tracing enabled for project: {os.environ['LANGSMITH_PROJECT']}")
+else:
+    print("LangSmith tracing disabled. Set LANGSMITH_API_KEY to enable monitoring.")
+```
+
+::: {.callout-warning title="API Key Required"}
+(3) OpenAI API Key
+
+Ensure your API key is available in the runtime environment before executing the RAG cells.
+:::
+
+## Part 1: Overview
+
+::: {.callout-important title="Why This Part Matters"}
+Run a minimal end-to-end RAG pipeline once to understand the big picture before diving into individual components.
+:::
+
+Reference: [RAG quickstart](https://python.langchain.com/docs/use_cases/question_answering/quickstart)
+
+```{python}
+import bs4
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.document_loaders import WebBaseLoader
+from langchain_community.vectorstores import Chroma
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnablePassthrough
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+
+#### INDEXING ####
+
+# 1) Load source documents from the web
+# Create a web document loader that fetches and parses content from a web page
+loader = WebBaseLoader(
+    # One or more URLs to load. Here, we load a single blog post.
+    web_paths=("https://lilianweng.github.io/posts/2023-06-23-agent/",),
+
+    # Extra BeautifulSoup parsing options passed to the loader
+    bs_kwargs=dict(
+        # Restrict parsing to only specific parts of the HTML page.
+        # This avoids loading unrelated content such as navigation, footer, ads, etc.
+        parse_only=bs4.SoupStrainer(
+            # Keep only elements whose CSS class matches one of these:
+            # - "post-content": the main article body
+            # - "post-title": the article title
+            # - "post-header": header-related content
+            class_=("post-content", "post-title", "post-header")
+        )
+    ),
+)
+docs = loader.load()
+
+# 2) Split long text into smaller chunks (better for embedding and retrieval)
+text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+splits = text_splitter.split_documents(docs)
+
+# 3) Convert each chunk into a vector and store in Chroma
+vectorstore = Chroma.from_documents(documents=splits, 
+                                    embedding=OpenAIEmbeddings())
+
+# 4) Create a retriever interface to fetch relevant chunks later
+retriever = vectorstore.as_retriever()
+
+#### RETRIEVAL and GENERATION ####
+
+# Prompt template that tells the model how to use context
+template = """Use the following context to answer the question.
+If the answer is not in the context, say you do not know.
+
+Context:
+{context}
+
+Question: {question}
+"""
+prompt = ChatPromptTemplate.from_template(template)
+print(prompt.format(context="This is some example context.", question="What is the question?"))
+```
+
+::: {.callout-note title="How the Prompt Is Constructed"}
+1. Define a template with placeholders: {context} and {question}.
+2. Compile it with ChatPromptTemplate.from_template(template).
+3. At runtime, fill inputs:
+   - context from retriever | format_docs
+   - question from RunnablePassthrough()
+4. Send the completed prompt to the LLM.
+:::
+
+```{python}
+# LLM with deterministic setting (temperature=0 => more repeatable answers)
+llm = ChatOpenAI(model_name="gpt-3.5-turbo", temperature=0)
+
+# Helper function:
+# Takes a list of retrieved Document objects and combines their text content
+# into a single string separated by blank lines.
+# This creates the context block that will later be inserted into the prompt.
+def format_docs(docs):
+    return "\n\n".join(doc.page_content for doc in docs)
+
+# RAG chain:
+# 1. The user question is passed in.
+# 2. The retriever uses that question to fetch relevant documents.
+# 3. format_docs converts those documents into one context string.
+# 4. The original question is passed through unchanged via RunnablePassthrough().
+# 5. Both "context" and "question" are inserted into the prompt template.
+# 6. The prompt is sent to the language model.
+# 7. The model output is parsed into plain text.
+rag_chain = (
+    {
+        # Build the "context" input by sending the question to the retriever
+        # and then formatting the retrieved documents into one text block.
+        "context": retriever | format_docs,
+
+        # Forward the original user question unchanged as the "question" input.
+        "question": RunnablePassthrough(),
+    }
+    | prompt          # Fill the prompt template with context and question
+    | llm             # Send the completed prompt to the language model
+    | StrOutputParser()  # Convert the model response into a plain string
+)
+
+# Ask a question grounded in the indexed document
+rag_chain.invoke(
+    "What is Task Decomposition?",
+    config={"run_name": "rag_overview", "tags": ["notebook", "rag", "overview"]},
+)
+```
+
+## Part 2: Indexing
+
+::: {.callout-important title="Business Perspective"}
+Indexing is the data-preparation phase of RAG: you build a searchable knowledge base before users start asking questions.
+:::
+
+![Screenshot 2024-02-12 at 1.36.56 PM.png](attachment:d1c0f19e-1f5f-4fc6-a860-16337c1910fa)
+
+```{python}
+# Tiny toy example: one question and one short document
+question = "What kinds of pets do I like?"
+document = "My favorite pet is a cat."
+```
+
+[Count tokens](https://github.com/openai/openai-cookbook/blob/main/examples/How_to_count_tokens_with_tiktoken.ipynb) considering [~4 char / token](https://help.openai.com/en/articles/4936856-what-are-tokens-and-how-to-count-them)
+
+```{python}
+import tiktoken
+
+def num_tokens_from_string(string: str, encoding_name: str) -> int:
+    """Returns the number of tokens in a text string."""
+    # Token count is important because LLM APIs charge by tokens
+    encoding = tiktoken.get_encoding(encoding_name)
+    num_tokens = len(encoding.encode(string))
+    return num_tokens
+
+# Count how many tokens are in our question
+num_tokens_from_string(question, "cl100k_base")
+```
+
+[Text embedding models](https://python.langchain.com/docs/integrations/text_embedding/openai)
+
+```{python}
+from langchain_openai import OpenAIEmbeddings
+
+# Convert both texts into numeric vectors in the same embedding space
+embd = OpenAIEmbeddings()
+query_result = embd.embed_query(question)
+document_result = embd.embed_query(document)
+
+# Show vector dimensionality of both embeddings
+print("Query embedding dimensions:", len(query_result))
+print("Document embedding dimensions:", len(document_result))
+```
+
+## Part 3: Retrieval
+
+::: {.callout-important title="Core Idea"}
+Given a user question, retrieval selects the most relevant chunk(s) from the indexed data.
+:::
+
+This is what keeps the final answer grounded in your own content.
+
+[Cosine similarity](https://platform.openai.com/docs/guides/embeddings/frequently-asked-questions) is recommended (1 indicates identical) for OpenAI embeddings.
+
+```{python}
+import numpy as np
+
+def cosine_similarity(vec1, vec2):
+    # Compute how similar two vectors point in the same direction.
+    # In embedding-based retrieval, vectors with a smaller angle between them
+    # are considered more semantically similar.
+
+    # Compute the dot product:
+    # sum(vec1[i] * vec2[i]) over all dimensions
+    # This captures how strongly both vectors align dimension by dimension.
+    dot_product = np.dot(vec1, vec2)
+
+    # Compute the Euclidean length (magnitude) of vec1:
+    # sqrt(sum(vec1[i]^2))
+    norm_vec1 = np.linalg.norm(vec1)
+
+    # Compute the Euclidean length (magnitude) of vec2
+    norm_vec2 = np.linalg.norm(vec2)
+
+    # Normalize the dot product by both vector lengths.
+    # This removes the effect of absolute vector size and keeps only
+    # the directional similarity.
+    #
+    # Result:
+    #   1   -> vectors point in exactly the same direction
+    #   0   -> vectors are orthogonal (no directional similarity)
+    #  -1   -> vectors point in opposite directions
+    return dot_product / (norm_vec1 * norm_vec2)
+
+# Compare the embedding of the query with the embedding of the document
+similarity = cosine_similarity(query_result, document_result)
+
+# Print the similarity score
+print("Cosine Similarity:", similarity)
+```
+
+[Document Loaders](https://python.langchain.com/docs/integrations/document_loaders/)
+
+### Dot Product
+
+::: {.callout-note title="Geometric Form"}
+The dot product of two vectors can be written as:
+
+$$
+\vec{a} \cdot \vec{b} = \|\vec{a}\| \, \|\vec{b}\| \cos(\theta)
+$$
+
+where:
+- $\|\vec{a}\|$ is the length of vector $\vec{a}$
+- $\|\vec{b}\|$ is the length of vector $\vec{b}$
+- $\theta$ is the angle between the vectors
+:::
+
+Interpretation:
+- Same direction: large positive value
+- Orthogonal: value is zero
+- Opposite direction: negative value
+
+::: {.callout-tip title="Why It Matters for Retrieval"}
+Cosine similarity is the normalized form of the dot product:
+
+$$
+\cos(\theta) = \frac{\vec{a} \cdot \vec{b}}{\|\vec{a}\| \, \|\vec{b}\|}
+$$
+
+Cosine similarity focuses on direction, while raw dot product is also influenced by vector magnitude.
+:::
+
+```{python}
+#### INDEXING ####
+
+# Load blog content that we want the assistant to learn from
+import bs4
+from langchain_community.document_loaders import WebBaseLoader
+# Create a web document loader that fetches and parses content from a web page
+loader = WebBaseLoader(
+    # One or more URLs to load. Here, we load a single blog post.
+    web_paths=("https://lilianweng.github.io/posts/2023-06-23-agent/",),
+
+    # Extra BeautifulSoup parsing options passed to the loader
+    bs_kwargs=dict(
+        # Restrict parsing to only specific parts of the HTML page.
+        # This avoids loading unrelated content such as navigation, footer, ads, etc.
+        parse_only=bs4.SoupStrainer(
+            # Keep only elements whose CSS class matches one of these:
+            # - "post-content": the main article body
+            # - "post-title": the article title
+            # - "post-header": header-related content
+            class_=("post-content", "post-title", "post-header")
+        )
+    ),
+)
+# blog_docs is a list of document objects with text + metadata
+blog_docs = loader.load()
+# print the dimension of the loaded document list
+print("Number of documents loaded:", len(blog_docs))
+#print the first 10 lines of the first document to verify content
+```
+
+::: {.callout-tip title="Chunking Strategy"}
+[Splitter](https://python.langchain.com/docs/modules/data_connection/document_transformers/recursive_text_splitter)
+
+RecursiveCharacterTextSplitter is a strong default for generic text.
+It attempts to split in this order until chunks are small enough:
+- paragraph boundary (\n\n)
+- line break (\n)
+- space
+- character-level fallback
+
+This keeps semantically related text together as long as possible.
+:::
+
+```{python}
+# Split documents into chunks so retrieval can return focused evidence
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+text_splitter = RecursiveCharacterTextSplitter.from_tiktoken_encoder(
+    chunk_size=300, 
+    chunk_overlap=50)
+
+# Create chunked documents
+splits = text_splitter.split_documents(blog_docs)
+
+# Important: each split keeps metadata from the original document,
+# including the source link in metadata["source"].
+print("Source URL stored in chunk metadata:", splits[0].metadata.get("source"))
+print("Chunk text:", splits[0].page_content[:200], "...")
+
+# When we build the vector store with Chroma.from_documents(...),
+# this metadata is stored together with each embedded chunk.
+
+# print dimension of split list
+print("Number of chunks created:", len(splits))
+```
+
+[Vectorstores](https://python.langchain.com/docs/integrations/vectorstores/)
+
+```{python}
+# Build vector index: each chunk gets embedded and stored
+from langchain_openai import OpenAIEmbeddings
+from langchain_community.vectorstores import Chroma
+vectorstore = Chroma.from_documents(documents=splits, 
+                                    embedding=OpenAIEmbeddings())
+
+# Retriever abstracts the nearest-neighbor search over embeddings
+retriever = vectorstore.as_retriever()
+```
+
+## Part 3: Retrieval
+
+Retrieval means: given a user question, fetch the most relevant chunk(s) from the index.
+This is what keeps the final answer grounded in your own data.
+
+```{python}
+# Rebuild the vector store (same as above) for this standalone section
+from langchain_openai import OpenAIEmbeddings
+from langchain_community.vectorstores import Chroma
+vectorstore = Chroma.from_documents(documents=splits, 
+                                    embedding=OpenAIEmbeddings())
+
+
+# k=1 means: return only the single most relevant chunk
+retriever = vectorstore.as_retriever(search_kwargs={"k": 1})
+```
+
+```{python}
+# Retrieve the most relevant document chunk for this question
+docs = retriever.invoke("What is Task Decomposition?")
+```
+
+```{python}
+# Check how many chunks were returned (expected: 1 because k=1)
+len(docs)
+```
+
+## Part 4: Generation
+
+::: {.callout-warning title="Grounding Rule"}
+Generation should use retrieved context first and avoid unsupported guesses.
+:::
+
+Generation creates the final natural-language answer with the LLM.
+
+![Screenshot 2024-02-12 at 1.37.38 PM.png](attachment:f9b0e284-58e4-4d33-9594-2dad351c569a)
+
+```{python}
+from langchain_openai import ChatOpenAI
+from langchain_core.prompts import ChatPromptTemplate
+
+# Prompt template with two inputs: {context} and {question}
+# This pattern reduces hallucination by grounding the answer in provided context
+template = """Answer the question based only on the following context:
+{context}
+
+Question: {question}
+"""
+
+prompt = ChatPromptTemplate.from_template(template)
+# Display the prompt object
+prompt
+```
+
+```{python}
+# LLM configuration
+llm = ChatOpenAI(model_name="gpt-3.5-turbo", temperature=0)
+```
+
+```{python}
+# Chain = prompt formatting step followed by model call
+chain = prompt | llm
+```
+
+
+```{python}
+# Run the chain with retrieved context and a user question
+chain.invoke(
+    {"context": docs, "question": "What is Task Decomposition?"},
+    config={"run_name": "generation_step", "tags": ["notebook", "rag", "generation"]},
+)
+```
+
+from langchain_core.prompts import ChatPromptTemplate
+# Local prompt equivalent of a standard RAG prompt
+template_hub_like = """Use the following context to answer the question.
+If the answer is not in the context, say you do not know.
+
+Context:
+{context}
+
+Question: {question}
+"""
+prompt_hub_rag = ChatPromptTemplate.from_template(template_hub_like)
+
+### Why This Cell Matters: LangChain Chaining
+
+::: {.callout-note title="LCEL Composition"}
+This example demonstrates the LangChain Expression Language (LCEL): each step is composed into one pipeline with |.
+:::
+
+Pipeline flow:
+- RunnablePassthrough() forwards the user question
+- retriever populates context
+- prompt merges context and question
+- LLM generates the answer
+- StrOutputParser() returns plain text
+
+::: {.callout-important title="Takeaway"}
+The full RAG flow is defined as one readable chain instead of manually orchestrating each step.
+:::
+
+```{python}
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import RunnablePassthrough
+
+# Full RAG chain in one expression
+# question -> retrieve context -> build prompt -> call model -> return plain string
+rag_chain = (
+    {"context": retriever, "question": RunnablePassthrough()}
+    | prompt
+    | llm
+    | StrOutputParser()
+)
+
+# Final test question
+rag_chain.invoke(
+    "What is Task Decomposition?")
+```
+
+
